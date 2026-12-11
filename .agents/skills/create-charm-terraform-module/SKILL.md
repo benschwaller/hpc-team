@@ -11,6 +11,8 @@ Creates or reviews Terraform modules for individual Juju charms following the CC
 
 The specification assumes the Terraform Juju provider version is pessimistically held to ~> 1.0.
 
+For CI, tofu-test, and compliance-checker gotchas that apply after the module is written, go to [ci-gotchas.md](ci-gotchas.md).
+
 ## Process
 
 1. **Read the module directory** — Read all `.tf` files and `README.md` in the target directory to understand the current state. If creating a new module, check the charm's `metadata.yaml` or `charmcraft.yaml` to identify the charm name, endpoints (`provides`/`requires`), and whether it is subordinate. Also, add Terraform specific metadata files to the .gitignore file (see below).
