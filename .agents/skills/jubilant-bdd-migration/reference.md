@@ -4,6 +4,19 @@ Deep rules and configuration details for the `jubilant-bdd-migration`
 skill. See `SKILL.md` for the compact workflow and `examples.md` for
 concrete before/after code.
 
+## Contents
+
+- [Gherkinator YAML schema](#gherkinator-yaml-schema-source-of-truth)
+- [Gherkinator command reference](#gherkinator-command-reference-migration-relevant-subset)
+- [Target directory layout](#target-directory-layout)
+- [Pattern mapping](#pattern-mapping-existing-test--gherkinator-yaml--bdd)
+- [Command success and readiness](#command-success-output-assertions-and-readiness)
+- [Configuration snippets](#configuration-snippets)
+- [CLI options](#cli-options-provided-by-the-plugin)
+- [Preserving test ordering](#preserving-test-ordering)
+- [Verification checklist](#verification-checklist)
+- [Troubleshooting](#troubleshooting)
+
 ## Gherkinator YAML schema (source of truth)
 
 `test-plan.yaml` is a multi-document YAML file. Each document is one
@@ -182,6 +195,63 @@ tests/integration/
 | N/A | `background` | Shared `Background:` block. |
 | N/A | `examples` | `Scenario Outline:` + `Examples:` table. |
 
+## Command success, output assertions, and readiness
+
+### Built-in exec/action steps record failures
+
+`When I execute ...` and `When I run action ...` catch `jubilant.TaskError`
+and push the failed task onto `context.exec_results` or
+`context.action_results`. They are recording steps, not success assertions.
+If a later step depends on the operation, choose one of these explicit
+patterns:
+
+- Write a custom step that checks `result.success` (or action status and
+  return code) and fails with the command, return code, stdout, and stderr.
+- Assert on the appropriate results stack in a later custom Then step.
+- If the failure is transient, poll the required operation with
+  `context.wait()` and return `False` for each unsuccessful attempt. Do not
+  retry deterministic authorization or validation failures.
+
+Without one of these patterns, a failed When step can surface much later as
+an unrelated timeout, such as waiting for an email from a job that never
+ran. Expected failures need an explicit denial/failure assertion too.
+
+### Make state and count checks self-checking
+
+Inspect the selected step handler before relying on it. A repository's
+`output ... contains` handler may combine stdout and stderr without checking
+the exit code. Substring matching can then pass on the failure being tested:
+
+- `active` is a substring of `inactive`.
+- `0` is a substring of counts such as `10`, `20`, and `30`.
+
+For state, counts, and exact values, put the decision in the command and
+assert its exit code instead:
+
+```gherkin
+Then the command 'systemctl is-active --quiet slurmctld' on unit 'controller/0' as user 'nobody' succeeds
+Then the command 'grep -c tampered /etc/slurm/slurm.conf | grep -x 0' on unit 'controller/0' as user 'nobody' succeeds
+```
+
+`systemctl is-active --quiet` carries the state in its exit status. In the
+count check, the final `grep -x 0` accepts exactly zero; its status is the
+pipeline status. Reserve `output ... contains` for tokens that cannot occur
+in any failure output.
+
+Step families are not interchangeable. If switching from output matching to
+an exit-code assertion, change the entire phrase from `the output of ...`
+to `the command ... succeeds`; a hybrid phrase has no registered handler.
+
+### Poll real workload readiness
+
+Application `active` means the hook finished, not that a restarted daemon is
+ready to serve requests. A slurmctld relation/config handler can rewrite
+configuration and restart `slurmctld.service`; `systemctl restart` returning
+does not establish RPC readiness. After such an event, poll a real RPC such
+as `sinfo` from the login unit before submitting a job, or retry the
+success-asserting submission step with `context.wait()`. Do not use a fixed
+sleep.
+
 ## Configuration snippets
 
 ### `pyproject.toml`
@@ -284,6 +354,12 @@ After migration, confirm:
 - [ ] No custom `juju` fixture is defined; the plugin's `context` fixture
       is used.
 - [ ] Custom steps use `context.wait()` for polling, not `tenacity`.
+- [ ] Every required-success exec/action asserts its result; no later step
+      depends on a built-in recording step having succeeded.
+- [ ] State/count checks use self-checking commands and exit-code assertions;
+      output substrings cannot match failure-state output.
+- [ ] Relation/config changes that restart workloads are followed by real RPC
+      readiness polling before dependent operations.
 - [ ] `pytest-jubilant-bdd` is in the integration extras.
 - [ ] `pytest tests/integration/ -v` passes.
 - [ ] Original non-BDD tests are retained until the BDD suite is green.
@@ -313,3 +389,18 @@ After migration, confirm:
 **`TooManyDeployedAppsError`**
 - More than one model has an app with the same name. Add `in model
   'name'` to the relevant step.
+
+**A later Then step times out after `I execute` or `I run action`**
+- Inspect `context.exec_results` / `context.action_results` and the original
+  command error. Replace the recording step with a success-asserting custom
+  step when later behavior depends on it.
+
+**An output-contains assertion passes on a failure**
+- Check whether the expected token is a substring of failure output and
+  whether the handler checks the exit code. Convert state/count checks to a
+  self-checking command plus `the command ... succeeds`.
+
+**A job fails immediately after a relation or config change**
+- Treat application `active` as hook completion only. Poll a real RPC such as
+  `sinfo`, or retry the success-asserting submission step, until the restarted
+  service is ready.

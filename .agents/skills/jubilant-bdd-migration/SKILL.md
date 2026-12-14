@@ -1,6 +1,7 @@
 ---
 name: jubilant-bdd-migration
-description: Migrate an existing Juju charm repo's pytest integration tests to Behavior-Driven Development (BDD) by authoring YAML test plans with gherkinator that generate Gherkin feature files backed by pytest-jubilant-bdd's reusable step handlers. Use when asked to "migrate tests to BDD", "convert to Gherkin", "use pytest-jubilant-bdd", or to Gherkin-ize jubilant-based integration tests in a charm repo (e.g. slurm-charms, filesystem-charms, sssd-operator). Do NOT use for the pytest-jubilant-bdd plugin's own unit tests.
+description: Migrates an existing Juju charm repo's pytest integration tests to Behavior-Driven Development (BDD) with gherkinator-controlled YAML plans and pytest-jubilant-bdd steps, including success-asserting commands, unambiguous output checks, and real workload-readiness polling. Use when asked to "migrate tests to BDD", "convert to Gherkin", "use pytest-jubilant-bdd", or to Gherkin-ize jubilant-based integration tests in a charm repo (for example slurm-charms, filesystem-charms, sssd-operator). Do NOT use for the pytest-jubilant-bdd plugin's own unit tests.
+disable-model-invocation: true
 license: Apache-2.0
 compatibility: opencode
 ---
@@ -46,12 +47,19 @@ structured YAML, validated against a strict schema, and transpiled into
   `scenarios("features/<name>.feature")`.
 - DO use `context.wait()` for polling in custom steps; drop
   `tenacity.Retrying`.
+- DO use a success-asserting custom step for any exec/action whose success is
+  required by later steps; the built-in When steps record failures instead of
+  failing the scenario.
+- DO make state and count checks self-checking commands with exit-code
+  assertions. Reserve output-substring assertions for unambiguous tokens.
+- DO poll a real workload RPC before dependent operations after a relation or
+  config change; application `active` only proves that the hook completed.
 - DO consult the `reusable-step-handler` skill in the pytest-jubilant-bdd
   repo for the canonical `Context` API when authoring custom steps.
 - DO keep the original non-BDD tests in place until the BDD suite is fully
   green.
 
-## DO NOTs
+## Constraints
 
 - DO NOT hand-edit generated `.feature` files — they are overwritten on
   every `gherkinator generate`.
@@ -66,6 +74,13 @@ structured YAML, validated against a strict schema, and transpiled into
   pass — pause and ask the user.
 - DO NOT bypass `gherkinator validate` by editing the generated
   `.feature` file to silence schema errors.
+- DO NOT treat `I execute` or `I run action` as a success assertion. Inspect
+  `context.exec_results` / `context.action_results` explicitly or use a custom
+  step that fails on an unsuccessful result.
+- DO NOT assert a state or count with a substring that can occur in failure
+  output, such as `active` in `inactive` or `0` in `10`.
+- DO NOT use a fixed sleep or application `active` as a substitute for a real
+  service-readiness check.
 
 ## Framework facts (source of truth)
 
@@ -130,8 +145,8 @@ parser).
 
 | Step phrasing | Handler | Notes |
 |---|---|---|
-| `When I run action '{action}' on unit '{u}' [with parameters '{k=v ...}'] [in model '{model}']` | `run_action` | `unit`/`units` accepted; multiple targets as `'a/0', 'a/1', and 'a/2'`; params like `'debug=true key=val'`. Results pushed to `context.action_results`. |
-| `When I execute '{command}' on machine '{m}' [in model '{model}']` | `run_exec` | `machine`/`machines` and `unit`/`units` accepted. Results pushed to `context.exec_results`. |
+| `When I run action '{action}' on unit '{u}' [with parameters '{k=v ...}'] [in model '{model}']` | `run_action` | `unit`/`units` accepted; multiple targets as `'a/0', 'a/1', and 'a/2'`; params like `'debug=true key=val'`. Catches `TaskError` and pushes the result to `context.action_results`; it does not assert success. |
+| `When I execute '{command}' on machine '{m}' [in model '{model}']` | `run_exec` | `machine`/`machines` and `unit`/`units` accepted. Catches `TaskError` and pushes the result to `context.exec_results`; it does not assert success. |
 
 **Then (attestation):**
 
@@ -209,7 +224,7 @@ to Gherkin like this:
 A scenario is rendered as `Scenario: <title>` when it has no `examples`
 row, or as `Scenario Outline: <title>` with `Examples:` when it does.
 
-## Migration workflow
+## Process
 
 1. **Inspect the target repo.** Locate `tests/integration/**/*.py`,
    `conftest.py`, `charmcraft.yaml`, `metadata.yaml`. Identify which tests
@@ -221,6 +236,9 @@ row, or as `Scenario Outline: <title>` with `Examples:` when it does.
    - Actions (`juju.run`, `juju.exec`, config changes) → **When** steps.
    - Assertions (status, messages, command output, action results) →
      **Then** steps.
+   - Classify each exec/action as required-success, expected-failure, or
+     result-for-later. Required-success operations need a custom asserting
+     step; the built-in When steps only record their results.
    - Note any test that does NOT map to a built-in step — that becomes a
      custom step.
    - Group tests into logical features (one `.feature` file per group:
@@ -256,7 +274,9 @@ row, or as `Scenario Outline: <title>` with `Examples:` when it does.
    - `background`: shared Given steps (typically `Given I add model 'test'`).
    - `scenarios`: one entry per original test. First line is the scenario
      title; subsequent lines are Given/When/Then steps using the exact
-     phrasing from the step reference table.
+     phrasing from the step reference table. For state/count assertions, use
+     a self-checking command and the command-succeeds step family rather than
+     an output-contains step with an ambiguous token.
 
    See [examples.md](examples.md) for full YAML test plan examples.
 
@@ -280,8 +300,11 @@ row, or as `Scenario Outline: <title>` with `Examples:` when it does.
    built-in equivalent) in `tests/integration/test_<feature>.py`. Each
    module loads its scenarios with `scenarios("features/<name>.feature")`
    and defines any custom steps the framework doesn't already provide. Use
-   the `context` fixture and `context.wait()` for polling. Templates are in
-   [examples.md](examples.md).
+   the `context` fixture and `context.wait()` for polling. Assert
+   `result.success` (or action status and return code) for required-success
+   operations. Retry only transient failures, and poll a real RPC such as
+   `sinfo` when a relation/config event can restart the workload. Templates
+   are in [examples.md](examples.md).
 
 7. **Configure the repo.** Add `pytest-jubilant-bdd` to the integration
    test dependencies. Do **not** redefine a `juju` fixture — the plugin
@@ -295,7 +318,9 @@ row, or as `Scenario Outline: <title>` with `Examples:` when it does.
    just integration
    ```
 
-   Fix-and-rerun until green. After the suite is green for a given plan,
+   Before declaring a scenario green, audit every prerequisite exec/action
+   and output assertion for swallowed failures and failure-output substring
+   matches. Fix-and-rerun until green. After the suite is green for a given plan,
    flip the corresponding YAML `status` field from `planned` to
    `implemented` and re-run `gherkinator generate` so the regenerated
    `.feature` file carries the `@implemented` tag.
@@ -330,16 +355,19 @@ Use these to check skill routing and behavior.
 - "Explain how `Context.wait()` polls."
 
 **Edge case:**
-- "Migrate these tests, but preserve `@pytest.mark.order` across feature
-  files and keep the action-result assertions."
+- "Migrate mail and security scenarios where `srun` can race a slurmctld
+  restart and service-state/count checks must not pass on failure output."
+  Expected behavior: use a success-asserting submission step, poll `sinfo`
+  for RPC readiness, and use self-checking commands with exit-code assertions.
 
 ## Supporting files
 
 - [reference.md](reference.md) — gherkinator TestPlan schema, command
-  reference, pattern-mapping table, `conftest.py`/`pyproject.toml`
-  snippets, CLI options, ordering, verification checklist, troubleshooting.
+  reference, pattern-mapping table, command-success and readiness semantics,
+  configuration snippets, verification checklist, and troubleshooting.
 - [examples.md](examples.md) — full before/after migrations showing the
-  YAML → gherkinator → `.feature` pipeline and custom-step templates.
+  YAML → gherkinator → `.feature` pipeline, success-asserting custom steps,
+  real RPC readiness polling, and unambiguous command assertions.
 
 ## Related resources
 

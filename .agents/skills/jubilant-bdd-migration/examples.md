@@ -4,6 +4,18 @@ Concrete before/after migrations and custom-step templates for the
 `jubilant-bdd-migration` skill. See `SKILL.md` for the step reference and
 `reference.md` for configuration, schema, and rules.
 
+## Contents
+
+- [Full before/after pipeline](#full-beforeafter-pipeline)
+- [Local-charm deploy example](#local-charm-deploy-example)
+- [Multi-model integration example](#multi-model-integration-example)
+- [Parametrised scenario](#parametrised-scenario-scenario-outline)
+- [Multi-document YAML](#multi-document-yaml-one-file-many-features)
+- [Incremental migration](#incremental-migration-with---risk--status)
+- [Removing a plan](#removing-a-plan-you-no-longer-want)
+- [Custom step templates](#custom-step-templates)
+- [Success-asserting commands and readiness](#success-asserting-commands-and-real-readiness)
+
 All examples follow the same pipeline:
 
 1. Author YAML test plans in `tests/integration/features/test-plan.yaml`.
@@ -430,3 +442,79 @@ def capture_output(
 def assert_captured(scenario_state: dict, expected: str) -> None:
     assert scenario_state["stdout"] == expected
 ```
+
+## Success-asserting commands and real readiness
+
+Use these templates when a scenario depends on a command succeeding. They
+complement the result-stack assertion above; do not replace them with the
+built-in recording step.
+
+### Fail a required command immediately
+
+```python
+import jubilant
+from pytest_bdd import parsers, when
+from pytest_jubilant_bdd import Context
+
+
+@when(parsers.parse("I successfully execute '{command}' on unit '{unit}'"))
+def execute_required_command(context: Context, command: str, unit: str) -> None:
+    """Fail at the causal step, including command diagnostics."""
+    try:
+        result = context.get_juju().exec(command, unit=unit, wait=120)
+    except jubilant.TaskError as exc:
+        raise AssertionError(f"required command '{command}' failed: {exc}") from exc
+
+    assert result.success, (
+        f"required command '{command}' failed (rc={result.return_code}): "
+        f"stdout={result.stdout!r}, stderr={result.stderr!r}"
+    )
+```
+
+Retry this operation through `context.wait()` only when its failure can be
+transient. Keep deterministic failures immediate so the scenario reports the
+causal step rather than a later timeout.
+
+### Poll an RPC after a restart-causing event
+
+```python
+import jubilant
+from pytest_bdd import parsers, then
+from pytest_jubilant_bdd import Context
+
+
+@then(parsers.parse("Slurm RPCs are ready on unit '{unit}'"))
+def slurm_rpcs_ready(context: Context, unit: str) -> None:
+    """Wait for actual scheduler RPC service, not just active status."""
+    juju = context.get_juju()
+
+    def ready(_ctx: Context) -> bool:
+        try:
+            result = juju.exec("sinfo", unit=unit, wait=30)
+        except jubilant.TaskError:
+            return False
+        return result.success
+
+    context.wait(ready=ready)
+```
+
+Use this after a slurmctld relation/config change before `srun`, or make the
+success-asserting `srun` step itself retry transient failures. Application
+`active` alone is not a readiness gate.
+
+### Use exit codes for state and exact counts
+
+```gherkin
+# False-pass prone: "inactive" contains "active"; "10" contains "0".
+# Avoid these forms for state/count checks:
+# Then the output of 'systemctl is-active slurmctld' on unit 'controller/0' as user 'nobody' contains 'active'
+# Then the output of 'grep -c tampered /etc/slurm/slurm.conf' on unit 'controller/0' as user 'nobody' contains '0'
+
+# Self-checking commands carry the assertion in their exit status:
+Then the command 'systemctl is-active --quiet slurmctld' on unit 'controller/0' as user 'nobody' succeeds
+Then the command 'grep -c tampered /etc/slurm/slurm.conf | grep -x 0' on unit 'controller/0' as user 'nobody' succeeds
+```
+
+Change the whole step phrase when changing assertion style. `the output of
+... succeeds` is not a valid hybrid of the output-contains and
+command-succeeds handlers.
